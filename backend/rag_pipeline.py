@@ -16,6 +16,7 @@ from langchain_pymupdf4llm import PyMuPDF4LLMLoader
 from langchain_core.chat_history import InMemoryChatMessageHistory
 from langchain_core.documents import Document
 from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.output_parsers import StrOutputParser
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 from langchain_core.stores import InMemoryStore
 from langchain_text_splitters import RecursiveCharacterTextSplitter
@@ -53,6 +54,36 @@ Keep the answer concise and factual.
 PROMPT = ChatPromptTemplate.from_messages([
     ("system", SYSTEM_PROMPT),
     ("human", "Conversation history:\n{chat_history}\n\nQuestion:\n{question}\n\nContext:\n{context}\n\nAnswer:"),
+])
+
+QUERY_REWRITE_PROMPT = ChatPromptTemplate.from_messages([
+    (
+        "system",
+        """Rewrite the latest user question as a standalone search query.
+
+Use the conversation history only to resolve references such as:
+- it, they, that, those
+- the plan, the policy, the method
+- the previous section or topic
+
+Rules:
+1. Preserve the exact intent of the latest question.
+2. Include only context required to understand that question.
+3. Do not answer the question.
+4. Do not include unrelated earlier topics.
+5. If the question is already standalone, return it unchanged.
+6. Return only the rewritten query."""
+    ),
+    (
+        "human",
+        """Conversation history:
+{chat_history}
+
+Latest question:
+{question}
+
+Standalone search query:"""
+    ),
 ])
 
 CHAT_HISTORIES: Dict[str, InMemoryChatMessageHistory] = {}
@@ -338,6 +369,35 @@ def ingest_pdf(pdf_path: Path, chunk_size: int = 1000, chunk_overlap: int = 200)
     }
 
 
+def rewrite_retrieval_query(
+    question: str,
+    history: InMemoryChatMessageHistory,
+) -> str:
+    """Convert a conversational question into a standalone retrieval query."""
+
+    if not history.messages:
+        return question
+
+    # Retrieval usually needs only the latest exchange.
+    retrieval_history = _format_chat_history(
+        history,
+        max_messages=2,
+    )
+
+    chain = (
+        QUERY_REWRITE_PROMPT
+        | _llm(temperature=0.0)
+        | StrOutputParser()
+    )
+
+    rewritten_query = chain.invoke({
+        "chat_history": retrieval_history,
+        "question": question,
+    }).strip()
+
+    # Defensive fallback for an empty model response.
+    return rewritten_query or question
+
 
 def ask_question(
     question: str,
@@ -364,10 +424,9 @@ def ask_question(
             chat_history=chat_history_text,
         )
 
-    retrieval_query = (
-        f"{chat_history_text}\n\nFollow-up question: {redacted_question}"
-        if history.messages
-        else redacted_question
+    retrieval_query = rewrite_retrieval_query(
+        question=redacted_question,
+        history=history,
     )
     parent_docs = _parent_retriever(top_k=top_k).invoke(retrieval_query)
     docs = _rerank_documents(parent_docs, retrieval_query, top_k=top_k)

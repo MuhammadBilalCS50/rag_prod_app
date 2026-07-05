@@ -3,9 +3,9 @@
 This project creates a complete Retrieval-Augmented Generation pipeline:
 
 1. Upload a PDF.
-2. Extract PDF text using LangChain `PyPDFLoader`.
-3. Chunk text using `RecursiveCharacterTextSplitter`.
-4. Store chunks in persistent Chroma vector DB.
+2. Extract page-level Markdown using LangChain's `PyMuPDF4LLMLoader`.
+3. Split documents into 1000-character parents and 200-character children using `RecursiveCharacterTextSplitter`.
+4. Store child embeddings in persistent Chroma and parent documents in an in-memory document store.
 5. Ask questions from the indexed PDF.
 6. Upload an Excel evaluation dataset containing questions and reference answers.
 7. Generate RAG answers, retrieve top-k chunks, run RAGAS metrics, and export results to Excel.
@@ -150,8 +150,8 @@ POST /ingest-pdf
 Form data:
 
 - `file`: PDF file
-- `chunk_size`: optional, default 1000
-- `chunk_overlap`: optional, default 200
+
+The pipeline uses fixed 1000-character parent chunks and 200-character child chunks.
 
 ### 2. Ask Question
 
@@ -187,7 +187,7 @@ GET /download/{filename}
 
 ## Notes
 
-- Chroma is persistent. Indexed vectors are stored under `storage/chroma`.
+- Chroma child vectors are stored under `storage/chroma`; parent documents are held in memory and must be re-ingested after a backend restart.
 - Evaluation can take time because RAGAS uses LLM calls for metric scoring.
 - For best results, ingest the PDF before running evaluation.
 - The system uses OpenAI both for embeddings and answer generation.

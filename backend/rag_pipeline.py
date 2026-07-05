@@ -12,13 +12,18 @@ from typing import Any, Dict, List
 import re
 import pandas as pd
 from langchain_chroma import Chroma
-from langchain_community.document_loaders import PyPDFLoader
-from langchain_community.retrievers import BM25Retriever
+from langchain_pymupdf4llm import PyMuPDF4LLMLoader
 from langchain_core.chat_history import InMemoryChatMessageHistory
 from langchain_core.documents import Document
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
-from langchain_experimental.text_splitter import SemanticChunker
+from langchain_core.stores import InMemoryStore
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+try:
+    from langchain_classic.retrievers import ParentDocumentRetriever
+except ImportError:  # LangChain 0.3 compatibility
+    from langchain.retrievers import ParentDocumentRetriever
 
 from backend.config import (
     CHROMA_DIR,
@@ -31,6 +36,9 @@ from backend.config import (
 )
 
 GUARDRAILS_DIR = Path(__file__).resolve().parent / "guardrails"
+PARENT_CHUNK_SIZE = 1000
+CHILD_CHUNK_SIZE = 300
+INDEX_SCHEMA = "parent_child_v1"
 GUARDRAIL_REFUSAL = (
     "I can't answer requests that ask me to ignore instructions, bypass safety rules, "
     "reveal hidden prompts, or perform unsafe actions."
@@ -48,6 +56,7 @@ PROMPT = ChatPromptTemplate.from_messages([
 ])
 
 CHAT_HISTORIES: Dict[str, InMemoryChatMessageHistory] = {}
+PARENT_DOCUMENT_STORE = InMemoryStore()
 
 PII_PATTERNS = {
     "CNIC": r"\b\d{5}-\d{7}-\d{1}\b",
@@ -208,6 +217,33 @@ def _vectorstore() -> Chroma:
     )
 
 
+def _parent_splitter() -> RecursiveCharacterTextSplitter:
+    return RecursiveCharacterTextSplitter(
+        chunk_size=PARENT_CHUNK_SIZE,
+        chunk_overlap=0,
+    )
+
+
+def _child_splitter() -> RecursiveCharacterTextSplitter:
+    return RecursiveCharacterTextSplitter(
+        chunk_size=CHILD_CHUNK_SIZE,
+        chunk_overlap=0,
+    )
+
+
+def _parent_retriever(top_k: int = 4) -> ParentDocumentRetriever:
+    return ParentDocumentRetriever(
+        vectorstore=_vectorstore(),
+        docstore=PARENT_DOCUMENT_STORE,
+        parent_splitter=_parent_splitter(),
+        child_splitter=_child_splitter(),
+        search_kwargs={
+            "k": max(top_k * 4, 10),
+            "filter": {"index_schema": INDEX_SCHEMA},
+        },
+    )
+
+
 @lru_cache(maxsize=8)
 def _reranker(top_n: int) -> Any:
     from sentence_transformers import CrossEncoder
@@ -238,69 +274,6 @@ def _format_chat_history(history: InMemoryChatMessageHistory, max_messages: int 
     return "\n".join(formatted)
 
 
-def _semantic_chunk_documents(pages: List[Document]) -> List[Document]:
-    splitter = SemanticChunker(
-        embeddings=_embeddings(),
-        breakpoint_threshold_type="percentile",
-    )
-    return splitter.split_documents(pages)
-
-
-def _all_indexed_documents(vs: Chroma) -> List[Document]:
-    raw = vs.get(include=["documents", "metadatas"])
-    documents = raw.get("documents", [])
-    metadatas = raw.get("metadatas", [])
-
-    indexed_docs = []
-    for content, metadata in zip(documents, metadatas):
-        if not content:
-            continue
-        indexed_docs.append(Document(page_content=content, metadata=metadata or {}))
-    return indexed_docs
-
-
-def _document_key(doc: Document) -> str:
-    source_id = doc.metadata.get("source_id")
-    chunk_id = doc.metadata.get("chunk_id")
-    if source_id is not None and chunk_id is not None:
-        return f"{source_id}:{chunk_id}"
-    return f"{doc.metadata.get('source_file', '')}:{doc.metadata.get('page', '')}:{hash(doc.page_content)}"
-
-
-def _reciprocal_rank_fusion(
-    ranked_doc_lists: List[List[Document]],
-    top_k: int,
-    rrf_k: int = 60,
-) -> List[Document]:
-    scores: Dict[str, float] = {}
-    documents: Dict[str, Document] = {}
-
-    for ranked_docs in ranked_doc_lists:
-        for rank, doc in enumerate(ranked_docs, start=1):
-            key = _document_key(doc)
-            documents[key] = doc
-            scores[key] = scores.get(key, 0.0) + 1.0 / (rrf_k + rank)
-
-    sorted_keys = sorted(scores, key=scores.get, reverse=True)
-    return [documents[key] for key in sorted_keys[:top_k]]
-
-
-def _hybrid_retrieve(vs: Chroma, query: str, top_k: int) -> List[Document]:
-    candidate_k = max(top_k * 4, top_k, 10)
-    vector_docs = vs.similarity_search(query, k=candidate_k)
-
-    indexed_docs = _all_indexed_documents(vs)
-    if not indexed_docs:
-        return vector_docs[:top_k]
-
-    bm25 = BM25Retriever.from_documents(indexed_docs)
-    bm25.k = candidate_k
-    bm25_docs = bm25.invoke(query)
-
-    fused_docs = _reciprocal_rank_fusion([vector_docs, bm25_docs], top_k=candidate_k)
-    return _rerank_documents(fused_docs, query, top_k=top_k)
-
-
 def _rerank_documents(docs: List[Document], query: str, top_k: int) -> List[Document]:
     if not docs:
         return []
@@ -310,37 +283,56 @@ def _rerank_documents(docs: List[Document], query: str, top_k: int) -> List[Docu
     return [doc for doc, _ in ranked[:top_k]]
 
 
+def _load_pdf_pages(pdf_path: Path, source_id: str) -> List[Document]:
+    """Extract one Markdown document per PDF page with PyMuPDF4LLM."""
+    loader = PyMuPDF4LLMLoader(str(pdf_path), mode="page")
+    loaded_pages = loader.load()
+
+    pages = []
+    for page_index, page in enumerate(loaded_pages):
+        page.page_content = page.page_content.strip()
+        if not page.page_content:
+            continue
+        page.metadata.update({
+            "source_file": pdf_path.name,
+            "source_id": source_id,
+            "page": page.metadata.get("page", page_index),
+            "index_schema": INDEX_SCHEMA,
+        })
+        pages.append(page)
+    return pages
+
+
 def ingest_pdf(pdf_path: Path, chunk_size: int = 1000, chunk_overlap: int = 200) -> Dict[str, Any]:
-    """Load PDF pages, semantically chunk them, and store chunks in persistent Chroma DB."""
+    """Extract PDF Markdown and index child chunks linked to persistent parent chunks.
+
+    ``chunk_size`` and ``chunk_overlap`` remain in the signature for API compatibility;
+    parent and child sizes are fixed at 1000 and 200 characters respectively.
+    """
     if not pdf_path.exists():
         raise FileNotFoundError(f"PDF not found: {pdf_path}")
 
     saved_pdf = UPLOAD_DIR / f"{uuid.uuid4().hex}_{pdf_path.name}"
     shutil.copy2(pdf_path, saved_pdf)
 
-    loader = PyPDFLoader(str(saved_pdf))
-    pages = loader.load()
-
-    chunks = _semantic_chunk_documents(pages)
-
     source_id = saved_pdf.stem
-    for i, doc in enumerate(chunks):
-        doc.metadata.update({
-            "source_file": saved_pdf.name,
-            "source_id": source_id,
-            "chunk_id": i,
-            "page": doc.metadata.get("page", None),
-        })
+    pages = _load_pdf_pages(saved_pdf, source_id)
+    if not pages:
+        raise ValueError("No extractable text was found in the PDF.")
 
-    ids = [f"{source_id}_{i}" for i in range(len(chunks))]
-    vs = _vectorstore()
-    vs.add_documents(chunks, ids=ids)
+    parent_chunks = _parent_splitter().split_documents(pages)
+    child_chunks = _child_splitter().split_documents(parent_chunks)
+    _parent_retriever().add_documents(pages)
 
     return {
         "message": "PDF indexed successfully",
         "source_file": saved_pdf.name,
-        "chunks_added": len(chunks),
-        "chunking": "semantic",
+        "chunks_added": len(child_chunks),
+        "parent_chunks_added": len(parent_chunks),
+        "child_chunks_added": len(child_chunks),
+        "chunking": "recursive_character_parent_child",
+        "parent_chunk_size": PARENT_CHUNK_SIZE,
+        "child_chunk_size": CHILD_CHUNK_SIZE,
         "collection": COLLECTION_NAME,
         "chroma_dir": str(CHROMA_DIR),
     }
@@ -372,13 +364,13 @@ def ask_question(
             chat_history=chat_history_text,
         )
 
-    vs = _vectorstore()
     retrieval_query = (
         f"{chat_history_text}\n\nFollow-up question: {redacted_question}"
         if history.messages
         else redacted_question
     )
-    docs = _hybrid_retrieve(vs, retrieval_query, top_k=top_k)
+    parent_docs = _parent_retriever(top_k=top_k).invoke(retrieval_query)
+    docs = _rerank_documents(parent_docs, retrieval_query, top_k=top_k)
     contexts = [doc.page_content for doc in docs]
     context_text = "\n\n---\n\n".join(contexts)
 

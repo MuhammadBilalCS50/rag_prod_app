@@ -45,7 +45,17 @@ async def ingest_pdf_endpoint(
         temp_path.write_bytes(await file.read())
         return ingest_pdf(temp_path, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        error_details = traceback.format_exc()
+        print(error_details)
+
+        return JSONResponse(
+            status_code=500,
+            content={
+                "error": str(exc),
+                "error_type": type(exc).__name__,
+                "traceback": error_details,
+            },
+    )
 
 
 @app.post("/ask")

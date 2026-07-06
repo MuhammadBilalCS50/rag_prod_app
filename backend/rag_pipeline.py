@@ -18,7 +18,18 @@ from langchain_core.documents import Document
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
-from langchain_core.stores import InMemoryStore
+#from langchain_core.stores import InMemoryStore
+try:
+    from langchain_classic.storage import (
+        LocalFileStore,
+        create_kv_docstore,
+    )
+except ImportError:
+    # Compatibility with older LangChain releases.
+    from langchain.storage import (
+        LocalFileStore,
+        create_kv_docstore,
+    )
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 try:
@@ -34,6 +45,7 @@ from backend.config import (
     RERANKER_MODEL,
     RESULTS_DIR,
     UPLOAD_DIR,
+    PARENT_STORE_DIR,
 )
 
 GUARDRAILS_DIR = Path(__file__).resolve().parent / "guardrails"
@@ -87,7 +99,13 @@ Standalone search query:"""
 ])
 
 CHAT_HISTORIES: Dict[str, InMemoryChatMessageHistory] = {}
-PARENT_DOCUMENT_STORE = InMemoryStore()
+PARENT_BYTE_STORE = LocalFileStore(
+    root_path=str(PARENT_STORE_DIR),
+)
+
+PARENT_DOCUMENT_STORE = create_kv_docstore(
+    PARENT_BYTE_STORE,
+)
 
 PII_PATTERNS = {
     "CNIC": r"\b\d{5}-\d{7}-\d{1}\b",
@@ -354,6 +372,20 @@ def ingest_pdf(pdf_path: Path, chunk_size: int = 1000, chunk_overlap: int = 200)
     parent_chunks = _parent_splitter().split_documents(pages)
     child_chunks = _child_splitter().split_documents(parent_chunks)
     _parent_retriever().add_documents(pages)
+    output_path = RESULTS_DIR / "parent_chunks.txt"
+
+    parent_ids = list(PARENT_DOCUMENT_STORE.yield_keys())
+    parent_documents = PARENT_DOCUMENT_STORE.mget(parent_ids)
+
+    with output_path.open("w", encoding="utf-8") as file:
+        for parent_id, document in zip(parent_ids, parent_documents):
+            if document is None:
+                continue
+
+            file.write(f"Parent ID: {parent_id}\n")
+            file.write(f"Metadata: {document.metadata}\n")
+            file.write(document.page_content)
+            file.write("\n\n" + "=" * 80 + "\n\n")
 
     return {
         "message": "PDF indexed successfully",

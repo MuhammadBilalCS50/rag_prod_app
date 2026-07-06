@@ -17,6 +17,7 @@ CHROMA_DIR = Path(os.getenv("CHROMA_DIR", BASE_DIR / "storage" / "chroma"))
 UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", BASE_DIR / "storage" / "uploads"))
 RESULTS_DIR = Path(os.getenv("RESULTS_DIR", BASE_DIR / "storage" / "results"))
 COLLECTION_NAME = os.getenv("COLLECTION_NAME", "pdf_rag_collection")
+PARENT_STORE_DIR = Path(os.getenv("PARENT_STORE_DIR", BASE_DIR / "storage" / "parent_documents"))
 
 os.environ.setdefault("LANGSMITH_TRACING", LANGSMITH_TRACING)
 os.environ.setdefault("LANGCHAIN_TRACING_V2", LANGSMITH_TRACING)
@@ -30,5 +31,5 @@ if LANGSMITH_API_KEY:
 if LANGSMITH_ENDPOINT:
     os.environ.setdefault("LANGSMITH_ENDPOINT", LANGSMITH_ENDPOINT)
 
-for path in [CHROMA_DIR, UPLOAD_DIR, RESULTS_DIR]:
+for path in [CHROMA_DIR, UPLOAD_DIR, RESULTS_DIR, PARENT_STORE_DIR]:
     path.mkdir(parents=True, exist_ok=True)
